@@ -6,6 +6,10 @@ function archiveWindow(now = new Date()){
   const first = new Date(Date.UTC(Number(p.year),Number(p.month)-1-6,1)).toISOString().slice(0,10);
   return {today,first};
 }
+function isMadameXVenue(name){
+  const normalized = String(name ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
+  return /^(madame|madama) x(?: nyc| new york)?$/.test(normalized);
+}
 function historicalEntry(ev, window){
   const start=ev.start?.local;
   const day=typeof start==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(start) ? start.slice(0,10) : '';
@@ -16,7 +20,7 @@ function historicalEntry(ev, window){
   try{url=new URL(ev.url);}catch{return null;}
   if(url.protocol!=='https:' || !['www.eventbrite.com','eventbrite.com'].includes(url.hostname) ||
      !url.pathname.startsWith('/e/') || url.username || url.password) return null;
-  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname};
+  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname,...(isMadameXVenue(ev.venue?.name) ? {madameX:true} : {})};
 }
 async function serveHistory(res, token, orgId){
   res.setHeader('Access-Control-Allow-Origin','*');
@@ -27,7 +31,7 @@ async function serveHistory(res, token, orgId){
   const countFlag=(t,x)=>{ t[x===true?'true':x===false?'false':'missing']++; };
   for(let page=0; page<15; page++){
     const url=new URL('https://www.eventbriteapi.com/v3/organizations/'+encodeURIComponent(orgId)+'/events/');
-    url.search=new URLSearchParams({status:'live,started,ended,completed',order_by:'start_desc',time_filter:'past',page_size:'50'});
+    url.search=new URLSearchParams({status:'live,started,ended,completed',order_by:'start_desc',time_filter:'past',page_size:'50',expand:'venue'});
     if(continuation) url.searchParams.set('continuation',continuation);
     const upstream=await fetch(url,{headers:{Authorization:'Bearer '+token}});
     if(!upstream.ok) return res.status(502).json({error:'Event archive unavailable'});
