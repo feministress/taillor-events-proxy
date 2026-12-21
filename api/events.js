@@ -23,6 +23,8 @@ async function serveHistory(res, token, orgId){
   if(!token || !orgId) return res.status(503).json({error:'Archive unavailable'});
   const window=archiveWindow(), entries=new Map();
   let continuation=null;
+  const counts={pages:0,returned:0,inWindow:0,eligible:0,listed:{true:0,false:0,missing:0},inviteOnly:{true:0,false:0,missing:0},hideStart:{true:0,false:0,missing:0},series:0,child:0};
+  const countFlag=(t,x)=>{ t[x===true?'true':x===false?'false':'missing']++; };
   for(let page=0; page<15; page++){
     const url=new URL('https://www.eventbriteapi.com/v3/organizations/'+encodeURIComponent(orgId)+'/events/');
     url.search=new URLSearchParams({status:'live,started,ended,completed',order_by:'start_desc',time_filter:'past',page_size:'50'});
@@ -31,7 +33,17 @@ async function serveHistory(res, token, orgId){
     if(!upstream.ok) return res.status(502).json({error:'Event archive unavailable'});
     const data=await upstream.json(), events=data.events;
     if(!Array.isArray(events)) return res.status(502).json({error:'Event archive unavailable'});
+    counts.pages++;
+    counts.returned+=events.length;
     for(const ev of events){
+      const day=ev.start?.local?.slice(0,10);
+      if(!day||day<window.first||day>=window.today) continue;
+      counts.inWindow++;
+      countFlag(counts.listed,ev.listed);
+      countFlag(counts.inviteOnly,ev.invite_only);
+      countFlag(counts.hideStart,ev.hide_start_date);
+      if(ev.is_series===true) counts.series++;
+      if(ev.series_id) counts.child++;
       const event=historicalEntry(ev,window);
       if(event) entries.set(event.id,event);
     }
@@ -41,6 +53,8 @@ async function serveHistory(res, token, orgId){
     continuation=next;
   }
   res.setHeader('Cache-Control','s-maxage=600, stale-while-revalidate=60');
+  counts.eligible=entries.size;
+  console.info('Calendar archive counts',JSON.stringify(counts));
   return res.status(200).json({history:[...entries.values()]});
 }
 
