@@ -21,7 +21,7 @@ function historicalEntry(ev, window){
   try{url=new URL(ev.url);}catch{return null;}
   if(url.protocol!=='https:' || !['www.eventbrite.com','eventbrite.com'].includes(url.hostname) ||
      !url.pathname.startsWith('/e/') || url.username || url.password) return null;
-  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname,...(isMadameXVenue(ev.venue?.name) ? {madameX:true} : {})};
+  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname,...(ev.online_event===true ? {online:true} : isMadameXVenue(ev.venue?.name) ? {madameX:true} : {})};
 }
 async function serveHistory(res, token, orgId){
   res.setHeader('Access-Control-Allow-Origin','*');
