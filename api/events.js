@@ -11,7 +11,7 @@ function historicalEntry(ev, window){
   const day=typeof start==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(start) ? start.slice(0,10) : '';
   if(!day || day<window.first || day>=window.today || !publicHistoryStatuses.has(ev.status) ||
      ev.listed!==true || ev.invite_only!==false || ev.password || ev.hide_start_date!==false ||
-     ev.name?.text==='Daily Service' || !ev.name?.text || !ev.id || ev.is_series===true) return null;
+     ev.name?.text==='Daily Service' || !ev.name?.text || !ev.id || (ev.is_series===true && (!ev.series_id || String(ev.series_id)===String(ev.id)))) return null;
   let url;
   try{url=new URL(ev.url);}catch{return null;}
   if(url.protocol!=='https:' || !['www.eventbrite.com','eventbrite.com'].includes(url.hostname) ||
