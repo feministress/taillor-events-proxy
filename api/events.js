@@ -1,6 +1,56 @@
+const easternDay = new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
+const publicHistoryStatuses = new Set(['ended','completed','started','live']);
+function archiveWindow(now = new Date()){
+  const p = Object.fromEntries(easternDay.formatToParts(now).map(({type,value}) => [type,value]));
+  const today = p.year+'-'+p.month+'-'+p.day;
+  const first = new Date(Date.UTC(Number(p.year),Number(p.month)-1-6,1)).toISOString().slice(0,10);
+  return {today,first};
+}
+function historicalEntry(ev, window){
+  const start=ev.start?.local;
+  const day=typeof start==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(start) ? start.slice(0,10) : '';
+  if(!day || day<window.first || day>=window.today || !publicHistoryStatuses.has(ev.status) ||
+     ev.listed!==true || ev.invite_only!==false || ev.password || ev.hide_start_date!==false ||
+     ev.name?.text==='Daily Service' || !ev.name?.text || !ev.id || ev.is_series===true) return null;
+  let url;
+  try{url=new URL(ev.url);}catch{return null;}
+  if(url.protocol!=='https:' || !['www.eventbrite.com','eventbrite.com'].includes(url.hostname) ||
+     !url.pathname.startsWith('/e/') || url.username || url.password) return null;
+  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname};
+}
+async function serveHistory(res, token, orgId){
+  res.setHeader('Access-Control-Allow-Origin','*');
+  if(!token || !orgId) return res.status(503).json({error:'Archive unavailable'});
+  const window=archiveWindow(), entries=new Map();
+  let continuation=null;
+  for(let page=0; page<15; page++){
+    const url=new URL('https://www.eventbriteapi.com/v3/organizations/'+encodeURIComponent(orgId)+'/events/');
+    url.search=new URLSearchParams({status:'live,started,ended,completed',order_by:'start_desc',time_filter:'past',page_size:'50'});
+    if(continuation) url.searchParams.set('continuation',continuation);
+    const upstream=await fetch(url,{headers:{Authorization:'Bearer '+token}});
+    if(!upstream.ok) return res.status(502).json({error:'Event archive unavailable'});
+    const data=await upstream.json(), events=data.events;
+    if(!Array.isArray(events)) return res.status(502).json({error:'Event archive unavailable'});
+    for(const ev of events){
+      const event=historicalEntry(ev,window);
+      if(event) entries.set(event.id,event);
+    }
+    if(events.at(-1)?.start?.local?.slice(0,10)<window.first) break;
+    const next=data.pagination?.has_more_items ? data.pagination?.continuation : null;
+    if(!next || continuation===next) break;
+    continuation=next;
+  }
+  res.setHeader('Cache-Control','s-maxage=600, stale-while-revalidate=60');
+  return res.status(200).json({history:[...entries.values()]});
+}
+
 export default async function handler(req, res) {
   const token = process.env.EVENTBRITE_TOKEN;
   const orgId = process.env.EVENTBRITE_ORG_ID;
+  if(req.query?.history==='1'){
+    try { return await serveHistory(res,token,orgId); }
+    catch { return res.status(502).json({error:'Event archive unavailable'}); }
+  }
 
   let events = [];
   let continuation = null;
