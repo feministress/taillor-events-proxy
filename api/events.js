@@ -44,9 +44,37 @@ async function serveHistory(res, token, orgId){
   return res.status(200).json({history:[...entries.values()]});
 }
 
+async function serveBatch(req,res,token,orgId){
+  res.setHeader('Access-Control-Allow-Origin','*');
+  if(!token || !orgId) return res.status(503).json({error:'Events unavailable'});
+  const cursor=req.query?.cursor;
+  if(cursor!==undefined && (typeof cursor!=='string' || cursor.length>512))
+    return res.status(400).json({error:'Invalid page cursor'});
+  const url=new URL('https://www.eventbriteapi.com/v3/organizations/'+encodeURIComponent(orgId)+'/events/');
+  url.search=new URLSearchParams({status:'live',order_by:'start_asc',expand:'venue'});
+  if(cursor) url.searchParams.set('continuation',cursor);
+  const upstream=await fetch(url,{headers:{Authorization:'Bearer '+token}});
+  if(!upstream.ok) return res.status(502).json({error:'Event page unavailable'});
+  const data=await upstream.json();
+  if(!Array.isArray(data.events)) return res.status(502).json({error:'Event page unavailable'});
+  const events=data.events.filter(ev=>ev.name?.text!=='Daily Service').map(ev=>({
+    id:ev.id,name:{text:ev.name?.text},start:{local:ev.start?.local},
+    venue:{name:ev.venue?.name},online_event:ev.online_event,
+    url:ev.url,summary:ev.summary,logo:{url:ev.logo?.url||ev.logo?.original?.url}
+  }));
+  const reported=data.pagination?.has_more_items ? data.pagination?.continuation : null;
+  const next=typeof reported==='string' && reported.length<=512 && reported!==cursor ? reported : null;
+  res.setHeader('Cache-Control','s-maxage=300, stale-while-revalidate=60');
+  return res.status(200).json({events,next});
+}
+
 export default async function handler(req, res) {
   const token = process.env.EVENTBRITE_TOKEN;
   const orgId = process.env.EVENTBRITE_ORG_ID;
+  if(req.query?.batch==='1'){
+    try { return await serveBatch(req,res,token,orgId); }
+    catch { return res.status(502).json({error:'Event page unavailable'}); }
+  }
   if(req.query?.history==='1'){
     try { return await serveHistory(res,token,orgId); }
     catch { return res.status(502).json({error:'Event archive unavailable'}); }
