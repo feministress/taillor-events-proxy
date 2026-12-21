@@ -6,9 +6,14 @@ function archiveWindow(now = new Date()){
   const first = new Date(Date.UTC(Number(p.year),Number(p.month)-1-6,1)).toISOString().slice(0,10);
   return {today,first};
 }
-function isMadameXVenue(name){
-  const normalized = String(name ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
-  return /^(madame|madama) x(?: nyc| new york)?$/.test(normalized);
+function isMadameXVenue(venue, title, start){
+  const name = String(venue ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
+  if(/^(madame|madama) x(?: nyc| new york)?$/.test(name)) return true;
+  if(!['lower manhattan','10012'].includes(name)) return false;
+  const day = new Date(String(start ?? '').slice(0,10)+'T12:00:00Z').getUTCDay();
+  if(day!==0 && day!==5) return false;
+  const event = String(title ?? '').toLowerCase().replace(/&amp;/g,'&').trim();
+  return /^(?:drawminatrix|kneel\s*(?:&|and)\s*tell|humiliation nation|taillor happy hour mixer|bedroom ties|so tiny|impact 101|shutter|sapphic happy hour)\b/.test(event);
 }
 function historicalEntry(ev, window){
   const start=ev.start?.local;
@@ -20,7 +25,7 @@ function historicalEntry(ev, window){
   try{url=new URL(ev.url);}catch{return null;}
   if(url.protocol!=='https:' || !['www.eventbrite.com','eventbrite.com'].includes(url.hostname) ||
      !url.pathname.startsWith('/e/') || url.username || url.password) return null;
-  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname,...(isMadameXVenue(ev.venue?.name) ? {madameX:true} : {})};
+  return {id:String(ev.id),title:ev.name.text,start,url:url.origin+url.pathname,...(isMadameXVenue(ev.venue?.name,ev.name?.text,start) ? {madameX:true} : {})};
 }
 async function serveHistory(res, token, orgId){
   res.setHeader('Access-Control-Allow-Origin','*');
