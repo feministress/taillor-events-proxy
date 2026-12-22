@@ -6,11 +6,11 @@ const localDay = new Intl.DateTimeFormat('en-US', {timeZone:NY, year:'numeric', 
 const EVENT_ID = /^[0-9]{6,20}$/;
 const LIVE = new Set(['live','started','ended','completed']);
 const CANCELED = new Set(['canceled','cancelled']);
-const MAP_VERSION = 'pilot-2';
+const MAP_VERSION = 'pilot-3';
 const MAX_COUNTS = 3;
 const KNOWN_LOCATIONS = Object.freeze({
   'lower manhattan':'Lower Manhattan','madame x':'Lower Manhattan','madama x':'Lower Manhattan',
-  'the crown':'The Crown','brooklyn':'Brooklyn','bushwick brooklyn':'Brooklyn',
+  'the crown':'The Crown','brooklyn':'Brooklyn','bushwick':'Brooklyn','bushwick brooklyn':'Brooklyn',
 });
 const STANDARD_CLASSES = Object.freeze({
   'general admission':'ga', 'general admission ga':'ga', 'participating sub':'participating',
@@ -59,7 +59,7 @@ function syncSeriesConfig(env) {
   const ids=raw?raw.split(',').map(x=>x.trim()):[];
   if(ids.length>64||ids.some(x=>!idValue(x)))return null;
   const all=new Map(Object.entries(SERIES));
-  for(const id of ids)if(!all.has(id))all.set(id,{query:null,titles:[],publicLocations:KNOWN_LOCATIONS,classes:STANDARD_CLASSES,classIds:{}});
+  for(const id of ids)if(!all.has(id))all.set(id,{query:null,titles:[],verifyDirect:true,publicLocations:KNOWN_LOCATIONS,classes:STANDARD_CLASSES,classIds:{}});
   const rawMap=env.HOST_PORTAL_CLASS_MAP_JSON??'{}';let map;
   if(typeof rawMap!=='string'||rawMap.length>12000)return null;
   try{map=JSON.parse(rawMap);}catch{return null;}
@@ -117,9 +117,17 @@ function input(body) {
     (body.cursor===undefined||typeof body.cursor==='string'))return {action:'page',cursor:body.cursor};
   if(typeof body.series_id!=='string'||!idValue(body.series_id))return null;
   if(body.action==='occurrences'&&keys.every(k=>['action','series_id'].includes(k)))return {action:'occurrences',seriesId:body.series_id};
-  if(body.action==='class_labels'&&keys.every(k=>['action','series_id','occurrence_id'].includes(k))&&
-    typeof body.occurrence_id==='string'&&idValue(body.occurrence_id)&&body.occurrence_id!==body.series_id)
-    return {action:'class_labels',seriesId:body.series_id,id:body.occurrence_id};
+  if(body.action==='class_labels'){
+    if(keys.every(k=>['action','series_id','occurrence_id'].includes(k))&&
+      typeof body.occurrence_id==='string'&&idValue(body.occurrence_id)&&body.occurrence_id!==body.series_id)
+      return {action:'class_labels',seriesId:body.series_id,id:body.occurrence_id};
+    if(keys.every(k=>['action','series_id','occurrence_ids'].includes(k))&&Array.isArray(body.occurrence_ids)&&
+      body.occurrence_ids.length>0&&body.occurrence_ids.length<=MAX_COUNTS&&
+      body.occurrence_ids.every(x=>typeof x==='string'&&idValue(x)&&x!==body.series_id)&&
+      new Set(body.occurrence_ids).size===body.occurrence_ids.length)
+      return {action:'class_labels',seriesId:body.series_id,ids:body.occurrence_ids};
+    return null;
+  }
   if(body.action!=='counts'||!keys.every(k=>['action','series_id','occurrence_ids'].includes(k))||
     !Array.isArray(body.occurrence_ids)||!body.occurrence_ids.length||body.occurrence_ids.length>MAX_COUNTS||
     body.occurrence_ids.some(x=>typeof x!=='string'||!idValue(x)||x===body.series_id)||
@@ -214,14 +222,24 @@ function apiClient({fetcher,token,deadline,clockMs}) {
   return {get,paginate};
 }
 async function validateParent(api,org,id,rule) {
-  const events=await api.paginate('organizations/'+org+'/events/','events',{
-    name_filter:rule.query??undefined, show_series_parent:'true', status:'live,started,ended,completed',
-  });
-  const matches=events.filter(e=>idValue(e?.id)===id);
-  const parent=matches[0], title=validText(parent?.name?.text);
-  if(matches.length!==1||!title||!publicEntry(parent)||!LIVE.has(parent.status)||
+  let parent;
+  if(rule.verifyDirect){
+    // This route is available only for exact organizer-approved IDs configured on the server.
+    // A mismatched or inaccessible parent may never fall back to an organization-wide scan.
+    try{parent=await api.get('events/'+id+'/');}catch{return null;}
+  }else{
+    const events=await api.paginate('organizations/'+org+'/events/','events',{
+      name_filter:rule.query??undefined,show_series_parent:'true',status:'live,started,ended,completed',
+    });
+    const matches=events.filter(e=>idValue(e?.id)===id);
+    if(matches.length!==1)return null;
+    parent=matches[0];
+  }
+  const title=validText(parent?.name?.text);
+  if(idValue(parent?.id)!==id||!title||!publicEntry(parent)||!LIVE.has(parent.status)||
     parent.is_series!==true||(parent.series_id!=null&&idValue(parent.series_id)!==id)||
     (parent.organization_id!=null&&idValue(parent.organization_id)!==org)||
+    (parent.organization?.id!=null&&idValue(parent.organization.id)!==org)||
     (rule.titles.length&&!rule.titles.includes(normalized(title))))return null;
   return {id,title,verified_as_series_parent:true};
 }
@@ -380,6 +398,15 @@ export function createHandler({env=process.env,fetcher=fetch,now=()=>new Date(),
       const parent=await validateParent(api,config.org,id,rule);
       if(!parent)return res.status(409).json({error:'series_not_verified'});
       if(action.action==='class_labels'){
+        if(action.ids){
+          const occurrences=await Promise.all(action.ids.map(async occurrenceId=>{
+            try{
+              const classes=await classLabels(api,occurrenceId,id,rule,at,config.org);
+              return classes?{occurrence_id:occurrenceId,state:'checked',ticket_classes:classes}:{occurrence_id:occurrenceId,state:'unverified'};
+            }catch{return {occurrence_id:occurrenceId,state:'unavailable'};}
+          }));
+          return res.status(200).json({version:MAP_VERSION,series_id:id,occurrences});
+        }
         const classes=await classLabels(api,action.id,id,rule,at,config.org);
         if(!classes)return res.status(404).json({error:'occurrence_not_verified'});
         return res.status(200).json({version:MAP_VERSION,series_id:id,occurrence_id:action.id,ticket_classes:classes});
