@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 const ORIGIN = 'https://www.eventbriteapi.com';
 const NY = 'America/New_York';
@@ -6,8 +6,17 @@ const localDay = new Intl.DateTimeFormat('en-US', {timeZone:NY, year:'numeric', 
 const EVENT_ID = /^[0-9]{6,20}$/;
 const LIVE = new Set(['live','started','ended','completed']);
 const CANCELED = new Set(['canceled','cancelled']);
-const MAP_VERSION = 'pilot-1';
+const MAP_VERSION = 'pilot-2';
 const MAX_COUNTS = 3;
+const KNOWN_LOCATIONS = Object.freeze({
+  'lower manhattan':'Lower Manhattan','madame x':'Lower Manhattan','madama x':'Lower Manhattan',
+  'the crown':'The Crown','brooklyn':'Brooklyn','bushwick brooklyn':'Brooklyn',
+});
+const STANDARD_CLASSES = Object.freeze({
+  'general admission':'ga', 'general admission ga':'ga', 'participating sub':'participating',
+  'academy':'academy', 'academy member':'academy', 'taillor academy':'academy',
+});
+const KNOWN_CATEGORIES = new Set(['ga','participating','academy','ignore']);
 const MAX_PAGES = 8;
 const BUDGET_MS = 8500;
 
@@ -18,12 +27,8 @@ const SERIES = Object.freeze({
   '1375162822019': Object.freeze({
     query: 'Shutter',
     titles: ['shutter a taillor photoshoot event'],
-    publicLocations: Object.freeze({'lower manhattan':'Lower Manhattan','madame x':'Lower Manhattan','madama x':'Lower Manhattan'}),
-    classes: Object.freeze({
-      'general admission':'ga', 'general admission ga':'ga',
-      'participating sub':'participating',
-      'academy':'academy', 'academy member':'academy', 'taillor academy':'academy',
-    }),
+    publicLocations: KNOWN_LOCATIONS,
+    classes: STANDARD_CLASSES,
     classIds: Object.freeze({}),
   }),
 });
@@ -48,13 +53,52 @@ function authMatch(header, secret) {
   const digest=s=>createHash('sha256').update(s,'utf8').digest();
   return timingSafeEqual(digest(provided),digest(secret));
 }
+function syncSeriesConfig(env) {
+  const raw=env.HOST_PORTAL_ADDITIONAL_SERIES_IDS??'';
+  if(typeof raw!=='string'||raw.length>1300)return null;
+  const ids=raw?raw.split(',').map(x=>x.trim()):[];
+  if(ids.length>64||ids.some(x=>!idValue(x)))return null;
+  const all=new Map(Object.entries(SERIES));
+  for(const id of ids)if(!all.has(id))all.set(id,{query:null,titles:[],publicLocations:KNOWN_LOCATIONS,classes:STANDARD_CLASSES,classIds:{}});
+  const rawMap=env.HOST_PORTAL_CLASS_MAP_JSON??'{}';let map;
+  if(typeof rawMap!=='string'||rawMap.length>12000)return null;
+  try{map=JSON.parse(rawMap);}catch{return null;}
+  if(!map||typeof map!=='object'||Array.isArray(map))return null;
+  for(const [id,c] of Object.entries(map)){
+    if(!all.has(id)||!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).some(k=>!['ids','names'].includes(k)))return null;
+    const ids=c.ids??{}, names=c.names??{};
+    if(!ids||!names||typeof ids!=='object'||typeof names!=='object'||Array.isArray(ids)||Array.isArray(names)||
+      Object.entries(ids).some(([k,v])=>!idValue(k)||!KNOWN_CATEGORIES.has(v))||
+      Object.entries(names).some(([k,v])=>!k||k!==normalized(k)||k.length>100||!KNOWN_CATEGORIES.has(v)))return null;
+    const existing=all.get(id);
+    all.set(id,{...existing,classes:{...existing.classes,...names},classIds:{...existing.classIds,...ids}});
+  }
+  return all;
+}
+function signCursor(data,secret){
+  const text=Buffer.from(JSON.stringify(data)).toString('base64url');
+  return text+'.'+createHmac('sha256',secret).update('taillors-eventbrite-page:'+text).digest('base64url');
+}
+function cursorData(cursor,config,now){
+  if(typeof cursor!=='string'||cursor.length>1250||!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(cursor))return null;
+  const [data,mac]=cursor.split('.');
+  const expected=createHmac('sha256',config.secret).update('taillors-eventbrite-page:'+data).digest();
+  const presented=Buffer.from(mac,'base64url');
+  if(presented.length!==expected.length||!timingSafeEqual(expected,presented))return null;
+  let s;try{s=JSON.parse(Buffer.from(data,'base64url').toString('utf8'));}catch{return null;}
+  if(s?.org!==config.org||!Number.isSafeInteger(s?.exp)||s.exp<now.valueOf()||!s?.position)return null;
+  const x=s.position;
+  if(Object.keys(x).length!==1)return null;
+  if(typeof x.continuation==='string'&&x.continuation.length>0&&x.continuation.length<=700)return {continuation:x.continuation};
+  return Number.isSafeInteger(x.page)&&x.page>1?{page:x.page}:null;
+}
 function strictConfig(env){
   const secret=env.HOST_PORTAL_SYNC_SECRET;
   const token=env.EVENTBRITE_TOKEN;
   const org=env.EVENTBRITE_ORG_ID;
   if(typeof secret!=='string'||!/^[A-Za-z0-9_-]{32,240}$/.test(secret)) return null;
   // The pre-auth handler should not disclose whether the Eventbrite connector is configured.
-  return {secret, token: typeof token==='string'&&token.length>0&&!/[\r\n]/.test(token)?token:null, org:idValue(org)};
+  return {secret, series:syncSeriesConfig(env), token: typeof token==='string'&&token.length>0&&!/[\r\n]/.test(token)?token:null, org:idValue(org)};
 }
 function parseBody(req) {
   if(!String(req.headers?.['content-type']??'').toLowerCase().startsWith('application/json'))return null;
@@ -69,8 +113,13 @@ function input(body) {
   if(!body)return null;
   const keys=Object.keys(body);
   if(['series','discover'].includes(body.action)&&keys.length===1)return {action:body.action};
-  if(typeof body.series_id!=='string'||!Object.hasOwn(SERIES,body.series_id))return null;
+  if(body.action==='page'&&keys.every(k=>['action','cursor'].includes(k))&&
+    (body.cursor===undefined||typeof body.cursor==='string'))return {action:'page',cursor:body.cursor};
+  if(typeof body.series_id!=='string'||!idValue(body.series_id))return null;
   if(body.action==='occurrences'&&keys.every(k=>['action','series_id'].includes(k)))return {action:'occurrences',seriesId:body.series_id};
+  if(body.action==='class_labels'&&keys.every(k=>['action','series_id','occurrence_id'].includes(k))&&
+    typeof body.occurrence_id==='string'&&idValue(body.occurrence_id)&&body.occurrence_id!==body.series_id)
+    return {action:'class_labels',seriesId:body.series_id,id:body.occurrence_id};
   if(body.action!=='counts'||!keys.every(k=>['action','series_id','occurrence_ids'].includes(k))||
     !Array.isArray(body.occurrence_ids)||!body.occurrence_ids.length||body.occurrence_ids.length>MAX_COUNTS||
     body.occurrence_ids.some(x=>typeof x!=='string'||!idValue(x)||x===body.series_id)||
@@ -126,7 +175,7 @@ function occurrence(e, seriesId, config, now, org) {
 function pageEnd(meta, previous, seen) {
   if(!meta||typeof meta!=='object')throw new UpstreamError('pagination_unknown');
   if(typeof meta.continuation==='string'&&meta.continuation.length>0&&meta.has_more_items!==false){
-    if(meta.continuation.length>700||seen.has(meta.continuation))throw new UpstreamError('pagination_incomplete');
+    if(meta.continuation.length>700||seen.has(meta.continuation)||meta.continuation===previous?.continuation)throw new UpstreamError('pagination_incomplete');
     seen.add(meta.continuation);return {continuation:meta.continuation};
   }
   const n=meta.page_number, count=meta.page_count;
@@ -164,20 +213,19 @@ function apiClient({fetcher,token,deadline,clockMs}) {
   }
   return {get,paginate};
 }
-async function validateParent(api,org,id) {
-  const rule=SERIES[id];
+async function validateParent(api,org,id,rule) {
   const events=await api.paginate('organizations/'+org+'/events/','events',{
-    name_filter:rule.query, show_series_parent:'true', status:'live,started,ended,completed',
+    name_filter:rule.query??undefined, show_series_parent:'true', status:'live,started,ended,completed',
   });
   const matches=events.filter(e=>idValue(e?.id)===id);
-  const parent=matches[0];
-  if(matches.length!==1||!publicEntry(parent)||!LIVE.has(parent.status)||
+  const parent=matches[0], title=validText(parent?.name?.text);
+  if(matches.length!==1||!title||!publicEntry(parent)||!LIVE.has(parent.status)||
     parent.is_series!==true||(parent.series_id!=null&&idValue(parent.series_id)!==id)||
     (parent.organization_id!=null&&idValue(parent.organization_id)!==org)||
-    !rule.titles.includes(normalized(parent.name?.text)))return null;
-  return {id,title:validText(parent.name.text),verified_as_series_parent:true};
+    (rule.titles.length&&!rule.titles.includes(normalized(title))))return null;
+  return {id,title,verified_as_series_parent:true};
 }
-async function discoverPublic(api,org,now) {
+async function discoverPublic(api,org,now,rules) {
   const source=await api.paginate('organizations/'+org+'/events/','events',{
     show_series_parent:'true',status:'live,started',order_by:'start_asc',
   });
@@ -188,7 +236,7 @@ async function discoverPublic(api,org,now) {
       (e.organization_id!=null&&idValue(e.organization_id)!==org))continue;
     let item;
     if(e.is_series===true&&(e.series_id==null||idValue(e.series_id)===id)){
-      item={id,title,kind:'series_parent',enabled_for_sync:Object.hasOwn(SERIES,id)};
+      item={id,title,kind:'series_parent',enabled_for_sync:rules.has(id)};
     }else if(e.is_series===false&&e.series_id==null){
       const start=timestamp(e.start?.utc);
       if(!start||start.valueOf()<now.valueOf()||newYorkDay(start)>=endExclusive(now))continue;
@@ -200,6 +248,51 @@ async function discoverPublic(api,org,now) {
   }
   if(conflicts.size)throw new UpstreamError('conflicting_discovery');
   return [...rows.values()].sort((a,b)=>a.title.localeCompare(b.title)||a.id.localeCompare(b.id));
+}
+function pageRow(e,seriesRules,now,org){
+  const id=idValue(e?.id), seriesId=idValue(e?.series_id);
+  if(!id||!publicEntry(e)||!LIVE.has(e.status)||normalized(e.name?.text)==='daily service'||
+    (e.organization_id!=null&&idValue(e.organization_id)!==org))return null;
+  if(seriesId&&seriesId!==id){
+    const rule=seriesRules.get(seriesId)??{publicLocations:KNOWN_LOCATIONS};
+    const row=occurrence(e,seriesId,rule,now,org);
+    return row?{...row,kind:'series_occurrence'}:null;
+  }
+  // An ID cannot stand in for a series parent if Eventbrite has not positively identified a standalone.
+  if(e.is_series!==false||e.series_id!=null)return null;
+  const starts=timestamp(e.start?.utc),title=validText(e.name?.text);
+  if(!starts||!title||starts.valueOf()<now.valueOf()||newYorkDay(starts)>=endExclusive(now))return null;
+  return {id,series_id:id,title,starts_at:starts.toISOString(),public_location:locationLabel(e,{publicLocations:KNOWN_LOCATIONS}),
+    is_canceled:false,is_sold_out:officialSoldOut(e),kind:'standalone'};
+}
+function sanitizedRows(rows, map){
+  const out=new Map();
+  for(const raw of rows){
+    const e=map(raw);if(!e)continue;
+    const prior=out.get(e.id);
+    if(prior&&JSON.stringify(prior)!==JSON.stringify(e))throw new UpstreamError('conflicting_occurrences');
+    out.set(e.id,e);
+  }
+  return [...out.values()].sort((a,b)=>a.starts_at.localeCompare(b.starts_at)||a.id.localeCompare(b.id));
+}
+async function exactChild(api,id,parent,rule,now,org){
+  const raw=await api.get('events/'+id+'/',{expand:'venue,ticket_availability'});
+  const e=occurrence(raw,parent,rule,now,org);
+  return e?.id===id?e:null;
+}
+async function classLabels(api,id,parent,rule,now,org){
+  let e;
+  try{e=await exactChild(api,id,parent,rule,now,org);}catch(error){if(error?.code==='not_found')return null;throw error;}
+  if(!e||e.is_canceled)return null;
+  const items=await api.paginate('events/'+id+'/ticket_classes/','ticket_classes');
+  const safe=new Map();
+  for(const x of items){
+    const classId=idValue(x?.id),name=validText(x?.name,160);
+    if(!classId||!name)throw new UpstreamError('invalid_class_label');
+    if(safe.has(classId)&&safe.get(classId)!==name)throw new UpstreamError('conflicting_class_label');
+    safe.set(classId,name);
+  }
+  return [...safe].map(([id,name])=>({id,name}));
 }
 function aggregateClasses(items,config) {
   const buckets={ga:0,participating:0,academy:0};
@@ -254,43 +347,55 @@ export function createHandler({env=process.env,fetcher=fetch,now=()=>new Date(),
     if(!config||!authMatch(req.headers?.authorization,config.secret))return res.status(401).json({error:'unauthorized'});
     const action=input(parseBody(req));
     if(!action)return res.status(400).json({error:'invalid_request'});
-    if(!config.token||!config.org)return res.status(503).json({error:'sync_unavailable'});
+    if(!config.token||!config.org||!config.series)return res.status(503).json({error:'sync_unavailable'});
+    if(action.seriesId&&!config.series.has(action.seriesId))return res.status(400).json({error:'invalid_request'});
     const at=now(), api=apiClient({fetcher,token:config.token,deadline:clockMs()+BUDGET_MS,clockMs});
     try{
       if(action.action==='discover'){
-        const events=await discoverPublic(api,config.org,at);
+        const events=await discoverPublic(api,config.org,at,config.series);
         return res.status(200).json({version:MAP_VERSION,events});
+      }
+      if(action.action==='page'){
+        let position=null;
+        if(action.cursor!==undefined){
+          position=cursorData(action.cursor,config,at);
+          if(!position)return res.status(400).json({error:'invalid_cursor'});
+        }
+        const data=await api.get('organizations/'+config.org+'/events/',{status:'live',order_by:'start_asc',expand:'venue',...(position??{})});
+        if(!Array.isArray(data?.events)||data.events.length>250)throw new UpstreamError();
+        const next=pageEnd(data.pagination,position,new Set());
+        const occurrences=sanitizedRows(data.events,x=>pageRow(x,config.series,at,config.org));
+        return res.status(200).json({version:MAP_VERSION,horizon_ends_before_ny:endExclusive(at),occurrences,
+          next:next?signCursor({org:config.org,position:next,exp:at.valueOf()+3600000},config.secret):null});
       }
       if(action.action==='series'){
         const out=[];
         // This pilot allows one series; later additions should be explicitly bounded.
         for(const id of Object.keys(SERIES)){
-          const s=await validateParent(api,config.org,id);if(s)out.push(s);
+          const s=await validateParent(api,config.org,id,config.series.get(id));if(s)out.push(s);
         }
         return res.status(200).json({version:MAP_VERSION,series:out});
       }
-      const id=action.seriesId, rule=SERIES[id];
-      const parent=await validateParent(api,config.org,id);
+      const id=action.seriesId, rule=config.series.get(id);
+      const parent=await validateParent(api,config.org,id,rule);
       if(!parent)return res.status(409).json({error:'series_not_verified'});
+      if(action.action==='class_labels'){
+        const classes=await classLabels(api,action.id,id,rule,at,config.org);
+        if(!classes)return res.status(404).json({error:'occurrence_not_verified'});
+        return res.status(200).json({version:MAP_VERSION,series_id:id,occurrence_id:action.id,ticket_classes:classes});
+      }
       if(action.action==='counts'){
         const counts=await Promise.all(action.ids.map(x=>oneCount(api,x,id,rule,at,config.org)));
         return res.status(200).json({version:MAP_VERSION,series_id:id,occurrences:counts});
       }
-      const rows=await api.paginate('series/'+id+'/events/','events',{
-        order_by:'start_asc','start_date.range_start':at.toISOString(),'start_date.range_end':endExclusive(at)+'T12:00:00Z',
-        expand:'venue,ticket_availability',
+      // Use the production-tested organizer events endpoint. A name filter narrows the
+      // scout request only; the provider's exact series_id is the authority for every row.
+      const rows=await api.paginate('organizations/'+config.org+'/events/','events',{
+        status:'live',order_by:'start_asc',show_series_parent:'false',
+        name_filter:rule.query??parent.title,expand:'venue',
       });
-      const out=new Map(), removed=new Set();
-      for(const r of rows){
-        const e=occurrence(r,id,rule,at,config.org);if(!e)continue;
-        const prior=out.get(e.id);
-        if(prior&&JSON.stringify(prior)!==JSON.stringify(e))removed.add(e.id);
-        out.set(e.id,e);
-      }
-      // A conflicting duplicate means the sync cannot safely reconcile this series.
-      if(removed.size)throw new UpstreamError('conflicting_occurrences');
       return res.status(200).json({version:MAP_VERSION,series:parent,horizon_ends_before_ny:endExclusive(at),
-        occurrences:[...out.values()].sort((a,b)=>a.starts_at.localeCompare(b.starts_at)||a.id.localeCompare(b.id))});
+        occurrences:sanitizedRows(rows,x=>occurrence(x,id,rule,at,config.org))});
     } catch {
       // Upstream responses, headers, URLs, and exception text are intentionally not logged.
       return res.status(502).json({error:'upstream_unavailable'});
